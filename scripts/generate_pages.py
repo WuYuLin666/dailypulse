@@ -504,7 +504,10 @@ page = f"""<!DOCTYPE html>
 
       const title = document.createElement('h3');
       title.className = 'h5 mb-2 article-title';
-      title.innerHTML = art.titleNode.innerHTML;
+      // 标题去掉外链，避免点开后在国国内打不开外媒网站
+      const titleClone = art.titleNode.cloneNode(true);
+      titleClone.querySelectorAll('a').forEach((a) => a.replaceWith(...a.childNodes));
+      title.innerHTML = titleClone.innerHTML;
 
       const shareBtn = document.createElement('button');
       shareBtn.className = 'btn btn-sm btn-outline-secondary';
