@@ -1,0 +1,149 @@
+name: DailyPulse Report
+
+on:
+  schedule:
+    - cron: '41 22 * * *'  # UTC 22:41 = 北京 06:41，爷爷早上打开就能看到当天日报
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: dailypulse-pages
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    env:
+      TZ: Asia/Shanghai
+      # 自己的站点地址（GitHub Pages 项目页）：历史数据库与归档都从自己这里恢复
+      PAGES_BASE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+
+    steps:
+      - name: Checkout engine
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install Pillow
+          # 中文字体：用于生成“日报”App 图标（缺失时脚本会自动退回英文图标）
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq fonts-noto-cjk || true
+
+      - name: Build PWA icons
+        run: python scripts/make_icons.py
+
+      - name: Restore history DB from Pages
+        run: |
+          mkdir -p .state
+          curl -fsSL --max-time 25 "${PAGES_BASE}/data/dailypulse.db" -o .state/dailypulse.db 2>/dev/null || true
+          if [ -f .state/dailypulse.db ] && [ -s .state/dailypulse.db ]; then
+            echo "DB restored: $(du -sh .state/dailypulse.db | cut -f1)"
+          else
+            echo "No existing DB found, starting fresh"
+            rm -f .state/dailypulse.db
+          fi
+
+      - name: Generate Morning Report
+        env:
+          # 翻译：默认不配任何 Key 也能用（内置免费 Google 翻译回退）
+          LLM_TRANSLATE: 'true'
+          # 可选：在仓库 Settings → Secrets 配置 LLM_API_KEY 后可升级为 AI 翻译 + 板块速览
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+          LLM_MODEL: ${{ vars.LLM_MODEL }}
+          LLM_TRANSLATE_MODEL: ${{ vars.LLM_TRANSLATE_MODEL }}
+          LLM_SUMMARY_MODEL: ${{ vars.LLM_SUMMARY_MODEL }}
+          TRANSLATION_MAX_WORKERS: ${{ vars.TRANSLATION_MAX_WORKERS || '6' }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_FALLBACK_MODEL: ${{ vars.OPENAI_FALLBACK_MODEL }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          OPENAI_FALLBACK_ENABLED: ${{ vars.OPENAI_FALLBACK_ENABLED }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_BASE_URL: ${{ vars.NVIDIA_BASE_URL }}
+          NVIDIA_MODEL: ${{ vars.NVIDIA_MODEL }}
+          NVIDIA_FALLBACK_ENABLED: ${{ vars.NVIDIA_FALLBACK_ENABLED }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_BASE_URL: ${{ vars.OPENROUTER_BASE_URL }}
+          OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
+          OPENROUTER_SUMMARY_MODEL: ${{ vars.OPENROUTER_SUMMARY_MODEL }}
+          OPENROUTER_TRANSLATE_MODEL: ${{ vars.OPENROUTER_TRANSLATE_MODEL }}
+          OPENROUTER_FALLBACK_ENABLED: ${{ vars.OPENROUTER_FALLBACK_ENABLED }}
+          LLM_FALLBACK_API_KEY: ${{ secrets.LLM_FALLBACK_API_KEY }}
+          LLM_FALLBACK_BASE_URL: ${{ vars.LLM_FALLBACK_BASE_URL }}
+          LLM_FALLBACK_MODEL: ${{ vars.LLM_FALLBACK_MODEL }}
+        run: python run_mission.py --db-path .state/dailypulse.db
+
+      - name: Build Pages
+        run: |
+          set -e
+          DATE=$(date +%F)
+          echo "Building pages for $DATE"
+
+          python scripts/generate_pages.py "$DATE"
+
+          # 从自己的 Pages 拉取历史归档，保持历史列表连续
+          mkdir -p /tmp/pages/archive /tmp/pages/data /tmp/pages/assets
+          curl -fsSL --max-time 25 "${PAGES_BASE}/archive/index.json" -o /tmp/pages/archive/index.json 2>/dev/null || true
+          if [ -f /tmp/pages/archive/index.json ]; then
+            python3 -c 'import json; dates=json.load(open("/tmp/pages/archive/index.json")); print("\n".join(dates))' 2>/dev/null > /tmp/archive_dates.txt || true
+            while read -r d; do
+              if [ -z "$d" ] || [ "$d" = "$DATE" ]; then continue; fi
+              curl -fsSL --max-time 25 "${PAGES_BASE}/archive/${d}.html" -o "/tmp/pages/archive/${d}.html" 2>/dev/null || true
+            done < /tmp/archive_dates.txt
+          fi
+
+          cp index.html /tmp/pages/index.html
+          cp "archive/${DATE}.html" "/tmp/pages/archive/${DATE}.html"
+          if [ -f .state/dailypulse.db ]; then cp .state/dailypulse.db /tmp/pages/data/dailypulse.db; fi
+          cp web/manifest.webmanifest /tmp/pages/manifest.webmanifest
+          cp web/sw.js /tmp/pages/sw.js
+          cp web/icon-192.png web/icon-512.png web/apple-touch-icon.png web/favicon-32.png /tmp/pages/assets/
+          # 构建时下载 Bootstrap 并本地托管（页面运行时不再依赖外网 CDN）
+          curl -fsSL --max-time 40 "https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" -o /tmp/pages/assets/bootstrap.min.css \
+            || curl -fsSL --max-time 40 "https://unpkg.com/bootstrap@5.3.3/dist/css/bootstrap.min.css" -o /tmp/pages/assets/bootstrap.min.css
+          curl -fsSL --max-time 40 "https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" -o /tmp/pages/assets/bootstrap.bundle.min.js \
+            || curl -fsSL --max-time 40 "https://unpkg.com/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" -o /tmp/pages/assets/bootstrap.bundle.min.js
+
+          # 只保留最近 30 天归档
+          ls -t /tmp/pages/archive/*.html 2>/dev/null | tail -n +31 | xargs -r rm -f 2>/dev/null || true
+
+          # 重新生成归档索引
+          python3 -c "
+import json, os, glob
+files = sorted(glob.glob('/tmp/pages/archive/*.html'), reverse=True)
+dates = [os.path.basename(f).replace('.html', '') for f in files]
+print(json.dumps(dates))
+" > /tmp/pages/archive/index.json
+
+          find /tmp/pages -maxdepth 2 -type f | sort
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: /tmp/pages
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
