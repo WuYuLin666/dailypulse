@@ -125,12 +125,7 @@ jobs:
           ls -t /tmp/pages/archive/*.html 2>/dev/null | tail -n +31 | xargs -r rm -f 2>/dev/null || true
 
           # 重新生成归档索引
-          python3 -c "
-import json, os, glob
-files = sorted(glob.glob('/tmp/pages/archive/*.html'), reverse=True)
-dates = [os.path.basename(f).replace('.html', '') for f in files]
-print(json.dumps(dates))
-" > /tmp/pages/archive/index.json
+          python3 -c 'import json, os, glob; files = sorted(glob.glob("/tmp/pages/archive/*.html"), reverse=True); print(json.dumps([os.path.basename(f)[:-5] for f in files]))' > /tmp/pages/archive/index.json
 
           find /tmp/pages -maxdepth 2 -type f | sort
 
